@@ -238,12 +238,17 @@ WAV writing):
 
 | | scalar | Go 1.27 SIMD |
 |---|---|---|
-| throughput, one 3.6 s sentence | ~50× realtime | ~62× realtime |
-| throughput, one 41 s sentence | ~59× realtime | ~67× realtime |
-| first audio, short first sentence | ~30 ms | ~24 ms |
-| first audio, one 41 s sentence | ~465 ms | ~358 ms |
+| throughput, one 3.6 s sentence | ~57× realtime | ~64× realtime |
+| throughput, one 41 s sentence | ~72× realtime | ~72× realtime |
+| first audio, short first sentence | ~24 ms | ~24 ms |
+| first audio, one 41 s sentence | ~365 ms | ~353 ms |
 | model + lexicons load | ~15 ms | ~15 ms |
 | binary | ~21 MB | ~21 MB (28 MB with `espeakwasm`) |
+
+Long single sentences are dominated by the sentence-global prefix, which is
+load-bound rather than FMA-bound, so there the two builds converge. On an
+Apple M1 Pro (8 cores, 6P+2E) the same 4.3 s reference sentence runs at ~52×
+(SIMD) and ~34× (scalar): four NEON lanes instead of sixteen AVX-512 lanes.
 
 Dead float32 tensors are recycled by size between nodes and chunks, which
 avoids returning ~430 MB of scratch to the OS and mapping it again;
