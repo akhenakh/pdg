@@ -3,6 +3,8 @@ package engine
 import (
 	"fmt"
 	"math"
+	"os"
+	"sync"
 )
 
 // Kind is the storage type of a tensor. The model uses float32, int64
@@ -33,6 +35,11 @@ type Tensor struct {
 	F     []float32
 	F64   []float64
 	I     []int64
+
+	// shared marks a tensor whose storage is aliased by another tensor
+	// (Reshape/Squeeze reuse the input buffer). Aliased buffers are never
+	// recycled, since more than one environment entry refers to them.
+	shared bool
 }
 
 func numel(shape []int) int {
@@ -49,13 +56,77 @@ func newTensor(kind Kind, shape []int) *Tensor {
 	t := &Tensor{Kind: kind, Shape: s}
 	switch kind {
 	case F32:
-		t.F = make([]float32, n)
+		t.F = getF32Buf(n)
 	case F64:
 		t.F64 = make([]float64, n)
 	default:
 		t.I = make([]int64, n)
 	}
 	return t
+}
+
+// Scratch buffers -----------------------------------------------------------
+//
+// A sentence allocates several hundred float32 tensors, one per node, and the
+// streaming head allocates the same set again for every chunk: ~430 MB of
+// fresh pages for a 30 s sentence. Dead float32 buffers are recycled by exact
+// element count, which mainly avoids returning that memory to the OS and
+// mapping it again (visible as scavenger madvise time on darwin). Nothing here
+// is zero-filled: every op writes its output, except Gemm, ConvTranspose and
+// the generic Reduce path, which clear theirs.
+//
+// PDG_NO_POOL=1 disables recycling, for A/B measurement on a given platform.
+
+const (
+	poolMinElems = 512
+	poolMaxElems = 4 << 20 // cap on retained scratch, ~16 MiB
+)
+
+var (
+	poolOff = os.Getenv("PDG_NO_POOL") != ""
+	f32Pool = struct {
+		mu   sync.Mutex
+		by   map[int][][]float32
+		held int
+	}{by: make(map[int][][]float32)}
+)
+
+func getF32Buf(n int) []float32 {
+	if poolOff || n < poolMinElems || n > poolMaxElems {
+		return make([]float32, n)
+	}
+	f32Pool.mu.Lock()
+	if lst := f32Pool.by[n]; len(lst) > 0 {
+		b := lst[len(lst)-1]
+		f32Pool.by[n] = lst[:len(lst)-1]
+		f32Pool.held -= n
+		f32Pool.mu.Unlock()
+		return b
+	}
+	f32Pool.mu.Unlock()
+	return make([]float32, n)
+}
+
+func putF32Buf(b []float32) {
+	n := len(b)
+	if poolOff || n < poolMinElems || n > poolMaxElems {
+		return
+	}
+	f32Pool.mu.Lock()
+	if f32Pool.held+n <= poolMaxElems {
+		f32Pool.by[n] = append(f32Pool.by[n], b)
+		f32Pool.held += n
+	}
+	f32Pool.mu.Unlock()
+}
+
+// release recycles a dead tensor's storage.
+func release(t *Tensor) {
+	if t == nil || t.shared || t.Kind != F32 {
+		return
+	}
+	putF32Buf(t.F)
+	t.F = nil
 }
 
 func newF32(shape ...int) *Tensor { return newTensor(F32, shape) }

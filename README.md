@@ -245,6 +245,10 @@ WAV writing):
 | model + lexicons load | ~15 ms | ~15 ms |
 | binary | ~21 MB | ~21 MB (28 MB with `espeakwasm`) |
 
+Dead float32 tensors are recycled by size between nodes and chunks, which
+avoids returning ~430 MB of scratch to the OS and mapping it again;
+`PDG_NO_POOL=1` disables that, for measuring its effect on a given platform.
+
 The first-sound number is dominated by the sentence-global prefix (text side,
 durations, ConvNeXt trunk), not by the decoder head. Long single sentences
 therefore take longer to start than paragraphs, where the first sentence is

@@ -74,7 +74,8 @@ func reshapeNode(n *Node, env map[string]*Tensor) error {
 	if numel(target) != x.Numel() {
 		return fmt.Errorf("reshape %v to %v changes element count %d -> %d", x.Shape, target, x.Numel(), numel(target))
 	}
-	out := &Tensor{Kind: x.Kind, Shape: target, F: x.F, F64: x.F64, I: x.I}
+	x.shared = true
+	out := &Tensor{Kind: x.Kind, Shape: target, F: x.F, F64: x.F64, I: x.I, shared: true}
 	env[n.Out[0]] = out
 	return nil
 }
@@ -263,7 +264,8 @@ func squeezeNode(n *Node, env map[string]*Tensor, squeeze bool) error {
 				outShape = append(outShape, d)
 			}
 		}
-		env[n.Out[0]] = &Tensor{Kind: x.Kind, Shape: outShape, F: x.F, F64: x.F64, I: x.I}
+		x.shared = true
+		env[n.Out[0]] = &Tensor{Kind: x.Kind, Shape: outShape, F: x.F, F64: x.F64, I: x.I, shared: true}
 		return nil
 	}
 	if len(axes) == 0 {
@@ -299,7 +301,8 @@ func squeezeNode(n *Node, env map[string]*Tensor, squeeze bool) error {
 			outShape = append(outShape, x.Shape[k])
 		}
 	}
-	env[n.Out[0]] = &Tensor{Kind: x.Kind, Shape: outShape, F: x.F, F64: x.F64, I: x.I}
+	x.shared = true
+	env[n.Out[0]] = &Tensor{Kind: x.Kind, Shape: outShape, F: x.F, F64: x.F64, I: x.I, shared: true}
 	return nil
 }
 
@@ -839,6 +842,7 @@ func reduceNode(n *Node, env map[string]*Tensor, op reduceOp) error {
 	}
 	if axes == nil {
 		if n.intAttr("noop_with_empty_axes", 0) != 0 {
+			x.shared = true
 			env[n.Out[0]] = x
 			return nil
 		}
@@ -872,6 +876,8 @@ func reduceNode(n *Node, env map[string]*Tensor, op reduceOp) error {
 		for i := 0; i < out.Numel(); i++ {
 			out.set(i, 1)
 		}
+	} else if out.Kind == F32 {
+		clear(out.F)
 	}
 	os := strides(outShape)
 	pos := make([]int, rank)

@@ -241,6 +241,7 @@ func (g *Graph) runRange(env map[string]*Tensor, from, to int, rng *rand.Rand, k
 				}
 			}
 			if !isOutput {
+				release(env[name])
 				delete(env, name)
 			}
 		}

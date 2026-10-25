@@ -93,6 +93,7 @@ func gemmNode(n *Node, env map[string]*Tensor) error {
 		return fmt.Errorf("Gemm %v x %v: inner dimensions differ", a.Shape, b.Shape)
 	}
 	out := newF32(M, N)
+	clear(out.F)
 	doRows := func(ilo, ihi int) {
 		for i := ilo; i < ihi; i++ {
 			for k := 0; k < K; k++ {
@@ -295,6 +296,7 @@ func convTransposeNode(n *Node, env map[string]*Tensor) error {
 		return fmt.Errorf("ConvTranspose: negative output length")
 	}
 	out := newF32(N, Cout, Lout)
+	clear(out.F)
 	if bias != nil {
 		for nn := 0; nn < N; nn++ {
 			for oc := 0; oc < Cout; oc++ {
