@@ -247,8 +247,10 @@ WAV writing):
 
 Long single sentences are dominated by the sentence-global prefix, which is
 load-bound rather than FMA-bound, so there the two builds converge. On an
-Apple M1 Pro (8 cores, 6P+2E) the same 4.3 s reference sentence runs at ~52×
-(SIMD) and ~34× (scalar): four NEON lanes instead of sixteen AVX-512 lanes.
+Apple M1 Pro (8 cores, 6P+2E) the 4.3 s reference sentence runs at ~53×
+(SIMD) and ~38× (scalar): four NEON lanes instead of sixteen AVX-512 ones.
+Both builds claim parallel work dynamically, which matters there — a static
+split across 6 performance and 2 efficiency cores costs ~10%.
 
 Dead float32 tensors are recycled by size between nodes and chunks, which
 avoids returning ~430 MB of scratch to the OS and mapping it again;
