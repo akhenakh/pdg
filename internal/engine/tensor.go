@@ -36,9 +36,10 @@ type Tensor struct {
 	F64   []float64
 	I     []int64
 
-	// shared marks a tensor whose storage is aliased by another tensor
-	// (Reshape/Squeeze reuse the input buffer). Aliased buffers are never
-	// recycled, since more than one environment entry refers to them.
+	// shared marks a tensor whose storage the engine does not own: it is
+	// aliased by another tensor (Reshape/Squeeze reuse the input buffer) or it
+	// is a graph input supplied by the caller. Such buffers are never
+	// recycled.
 	shared bool
 }
 
