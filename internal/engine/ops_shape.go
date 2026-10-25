@@ -92,14 +92,22 @@ func transposeNode(n *Node, env map[string]*Tensor) error {
 	if len(perm) != rank {
 		return fmt.Errorf("perm %v has %d axes, input has %d", perm, len(perm), rank)
 	}
-	outShape := make([]int, rank)
-	for i, p := range perm {
+	for _, p := range perm {
 		if p < 0 || p >= rank {
 			return fmt.Errorf("bad perm %v", perm)
 		}
+	}
+	outShape := make([]int, rank)
+	for i, p := range perm {
 		outShape[i] = x.Shape[p]
 	}
 	out := newTensor(x.Kind, outShape)
+	if x.Kind == F32 {
+		if transposeF32(x.Shape, perm, x.F, out.F) {
+			env[n.Out[0]] = out
+			return nil
+		}
+	}
 	src := strides(x.Shape)
 	idx := make([]int, rank)
 	for i := 0; i < out.Numel(); i++ {
@@ -118,6 +126,97 @@ func transposeNode(n *Node, env map[string]*Tensor) error {
 	}
 	env[n.Out[0]] = out
 	return nil
+}
+
+// transposeF32 covers the two layouts the model uses: a swap of the last two
+// axes (tiled, cache friendly) and a permutation whose trailing axes are
+// untouched (copied as contiguous runs). It reports whether it handled the
+// transpose.
+func transposeF32(shape, perm []int, src, dst []float32) bool {
+	rank := len(shape)
+	// Everything but the last two axes in place: a batched 2-D transpose.
+	if rank >= 2 && perm[rank-2] == rank-1 && perm[rank-1] == rank-2 {
+		identity := true
+		for i := 0; i < rank-2; i++ {
+			if perm[i] != i {
+				identity = false
+				break
+			}
+		}
+		if identity {
+			batch := numel(shape[:rank-2])
+			m, nn := shape[rank-2], shape[rank-1]
+			transpose2D(src, dst, batch, m, nn)
+			return true
+		}
+	}
+	// The trailing axes of the output are the trailing axes of the input, so
+	// the innermost block of every row is contiguous on both sides.
+	k := 0
+	for i := rank - 1; i >= 0 && perm[i] == i; i-- {
+		k++
+	}
+	if k == 0 {
+		return false
+	}
+	inner := numel(shape[rank-k:])
+	outer := make([]int, rank-k)
+	for i := range outer {
+		outer[i] = shape[perm[i]]
+	}
+	nOuter := numel(outer)
+	permuted := perm[:rank-k]
+	xs := strides(shape)
+	idx := make([]int, len(outer))
+	pos := 0
+	for o := 0; o < nOuter; o++ {
+		off := 0
+		for d := range outer {
+			off += idx[d] * xs[permuted[d]]
+		}
+		copy(dst[pos:pos+inner], src[off:off+inner])
+		pos += inner
+		for d := len(outer) - 1; d >= 0; d-- {
+			idx[d]++
+			if idx[d] < outer[d] {
+				break
+			}
+			idx[d] = 0
+		}
+	}
+	return true
+}
+
+// transpose2D transposes batch matrices of m rows and n columns using 16x16
+// tiles, so both the source and destination accesses stay cache resident.
+func transpose2D(src, dst []float32, batch, m, n int) {
+	const tile = 16
+	dstBlock := make([]float32, tile*tile)
+	for b := 0; b < batch; b++ {
+		s := src[b*m*n : (b+1)*m*n]
+		d := dst[b*m*n : (b+1)*m*n]
+		for i0 := 0; i0 < m; i0 += tile {
+			imax := i0 + tile
+			if imax > m {
+				imax = m
+			}
+			for j0 := 0; j0 < n; j0 += tile {
+				jmax := j0 + tile
+				if jmax > n {
+					jmax = n
+				}
+				for i := i0; i < imax; i++ {
+					row := s[i*n+j0 : i*n+jmax]
+					for j, v := range row {
+						dstBlock[j*tile+i-i0] = v
+					}
+				}
+				for j := j0; j < jmax; j++ {
+					copy(d[j*m+i0:j*m+imax], dstBlock[(j-j0)*tile:(j-j0)*tile+imax-i0])
+				}
+			}
+		}
+	}
 }
 
 func squeezeNode(n *Node, env map[string]*Tensor, squeeze bool) error {
@@ -482,6 +581,12 @@ func sliceNode(n *Node, env map[string]*Tensor) error {
 		}
 	}
 	out := newTensor(x.Kind, outShape)
+	if x.Kind == F32 {
+		if sliceF32(out.F, x.F, x.Shape, outShape, start, step) {
+			env[n.Out[0]] = out
+			return nil
+		}
+	}
 	xs := strides(x.Shape)
 	pos := make([]int, rank)
 	for i := 0; i < out.Numel(); i++ {
@@ -500,6 +605,47 @@ func sliceNode(n *Node, env map[string]*Tensor) error {
 	}
 	env[n.Out[0]] = out
 	return nil
+}
+
+// sliceF32 copies the innermost contiguous runs of a slice: any trailing axes
+// that are sliced in full with step 1 become one memmove per outer index.
+func sliceF32(dst, src []float32, inShape, outShape, start, step []int) bool {
+	rank := len(inShape)
+	k := 0
+	for i := rank - 1; i >= 0; i-- {
+		if start[i] != 0 || step[i] != 1 || outShape[i] != inShape[i] {
+			break
+		}
+		k++
+	}
+	if k == 0 {
+		return false
+	}
+	inner := numel(outShape[rank-k:])
+	outer := outShape[:rank-k]
+	n := numel(outer)
+	if n*inner != len(dst) {
+		return false
+	}
+	xs := strides(inShape)
+	idx := make([]int, len(outer))
+	pos := 0
+	for o := 0; o < n; o++ {
+		off := 0
+		for d := range outer {
+			off += (start[d] + idx[d]*step[d]) * xs[d]
+		}
+		copy(dst[pos:pos+inner], src[off:off+inner])
+		pos += inner
+		for d := len(outer) - 1; d >= 0; d-- {
+			idx[d]++
+			if idx[d] < outer[d] {
+				break
+			}
+			idx[d] = 0
+		}
+	}
+	return true
 }
 
 func clamp(v, lo, hi int) int {
@@ -530,6 +676,12 @@ func expandNode(n *Node, env map[string]*Tensor) error {
 		return fmt.Errorf("expand %v to %v", x.Shape, target)
 	}
 	out := newTensor(x.Kind, shape)
+	if x.Kind == F32 {
+		if expandF32(out.F, x.F, x.Shape, shape) {
+			env[n.Out[0]] = out
+			return nil
+		}
+	}
 	xs := broadcastStrides(x.Shape, shape)
 	pos := make([]int, len(shape))
 	for i := 0; i < out.Numel(); i++ {
@@ -548,6 +700,38 @@ func expandNode(n *Node, env map[string]*Tensor) error {
 	}
 	env[n.Out[0]] = out
 	return nil
+}
+
+// expandF32 broadcasts x to shape by repeating contiguous blocks or by filling
+// rows with one value, the two forms that occur in the graph.
+func expandF32(dst, src []float32, from, shape []int) bool {
+	n := len(dst)
+	t := &Tensor{Kind: F32, Shape: from, F: src}
+	switch {
+	case len(src) == 1:
+		v := src[0]
+		for i := range dst {
+			dst[i] = v
+		}
+		return true
+	}
+	if p, ok := blockPeriod(t, shape); ok {
+		for base := 0; base < n; base += p {
+			copy(dst[base:base+p], src)
+		}
+		return true
+	}
+	if rowLen, ok := rowPeriod(t, shape, n); ok {
+		for r := 0; r*rowLen < n; r++ {
+			v := src[r]
+			d := dst[r*rowLen : (r+1)*rowLen]
+			for i := range d {
+				d[i] = v
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func rangeNode(n *Node, env map[string]*Tensor) error {
@@ -678,6 +862,12 @@ func reduceNode(n *Node, env map[string]*Tensor, op reduceOp) error {
 		}
 	}
 	out := newTensor(x.Kind, outShape)
+	if x.Kind == F32 {
+		if reduceTrailingF32(out.F, x.F, x.Shape, red, op) {
+			env[n.Out[0]] = out
+			return nil
+		}
+	}
 	if op == reduceProd {
 		for i := 0; i < out.Numel(); i++ {
 			out.set(i, 1)
@@ -720,6 +910,50 @@ func reduceNode(n *Node, env map[string]*Tensor, op reduceOp) error {
 	}
 	env[n.Out[0]] = out
 	return nil
+}
+
+// reduceTrailingF32 reduces a contiguous trailing group of axes: when the
+// reduced axes end at the last axis, every output element is a flat pass over
+// one contiguous input block.
+func reduceTrailingF32(dst, src []float32, shape []int, red map[int]bool, op reduceOp) bool {
+	rank := len(shape)
+	k := 0
+	for i := rank - 1; i >= 0; i-- {
+		if !red[i] {
+			break
+		}
+		k++
+	}
+	if k == 0 || len(dst) == 0 {
+		return false
+	}
+	block := numel(shape[rank-k:])
+	if block*len(dst) != len(src) {
+		return false
+	}
+	cnt := float32(block)
+	for o := 0; o < len(dst); o++ {
+		v := src[o*block : (o+1)*block]
+		var acc float32
+		switch op {
+		case reduceProd:
+			acc = 1
+			for _, x := range v {
+				acc *= x
+			}
+		case reduceMean:
+			for _, x := range v {
+				acc += x
+			}
+			acc /= cnt
+		default:
+			for _, x := range v {
+				acc += x
+			}
+		}
+		dst[o] = acc
+	}
+	return true
 }
 
 func cumsumNode(n *Node, env map[string]*Tensor) error {

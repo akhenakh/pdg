@@ -46,82 +46,44 @@ func (g *Graph) exec(n *Node, env map[string]*Tensor, rng *rand.Rand) error {
 		if err != nil {
 			return err
 		}
-		var fn func(float64, float64) float64
-		if a.Kind == I64 {
-			switch n.Op {
-			case "Add":
-				fn = func(x, y float64) float64 { return float64(int64(x) + int64(y)) }
-			case "Sub":
-				fn = func(x, y float64) float64 { return float64(int64(x) - int64(y)) }
-			case "Mul":
-				fn = func(x, y float64) float64 { return float64(int64(x) * int64(y)) }
-			default:
-				fn = func(x, y float64) float64 {
-					if int64(y) == 0 {
-						return 0
-					}
-					return float64(int64(x) / int64(y))
-				}
+		if a.Kind == F32 && b.Kind == F32 {
+			r, err := binOpF32(n.Op, a, b)
+			if err != nil {
+				return err
 			}
-		} else {
-			switch n.Op {
-			case "Add":
-				fn = func(x, y float64) float64 { return x + y }
-			case "Sub":
-				fn = func(x, y float64) float64 { return x - y }
-			case "Mul":
-				fn = func(x, y float64) float64 { return x * y }
-			default:
-				fn = func(x, y float64) float64 { return x / y }
-			}
+			return put(r)
 		}
-		r, err := binOp(a, b, fn)
+		r, err := binOp(a, b, arithFunc(n.Op, a.Kind))
 		if err != nil {
 			return err
 		}
 		return put(r)
 
-	case "Neg":
+	case "Neg", "Abs", "Sin", "Cos", "Exp", "Sqrt", "Reciprocal",
+		"Tanh", "Erf", "Sigmoid":
 		t, err := t0()
 		if err != nil {
 			return err
 		}
-		out := newTensor(t.Kind, t.Shape)
-		for i := 0; i < t.Numel(); i++ {
-			out.set(i, -t.at(i))
+		if t.Kind == F32 {
+			if out := unaryF32(n.Op, t); out != nil {
+				return put(out)
+			}
 		}
-		return put(out)
-	case "Abs":
-		t, err := t0()
-		if err != nil {
-			return err
-		}
-		out := newTensor(t.Kind, t.Shape)
-		for i := 0; i < t.Numel(); i++ {
-			out.set(i, math.Abs(t.at(i)))
-		}
-		return put(out)
-	case "Sin":
-		return unaryNode(n, env, math.Sin)
-	case "Cos":
-		return unaryNode(n, env, math.Cos)
-	case "Exp":
-		return unaryNode(n, env, math.Exp)
-	case "Sqrt":
-		return unaryNode(n, env, math.Sqrt)
-	case "Reciprocal":
-		return unaryNode(n, env, func(x float64) float64 { return 1 / x })
-	case "Tanh":
-		return unaryNode(n, env, math.Tanh)
-	case "Erf":
-		return unaryNode(n, env, math.Erf)
-	case "Sigmoid":
-		return unaryNode(n, env, func(x float64) float64 { return 1 / (1 + math.Exp(-x)) })
+		return unaryNode(n, env, unaryFunc(n.Op))
+
 	case "Floor":
 		return unaryNode(n, env, math.Floor)
 	case "Round":
 		return unaryNode(n, env, math.RoundToEven)
 	case "LeakyRelu":
+		t, err := t0()
+		if err != nil {
+			return err
+		}
+		if t.Kind == F32 {
+			return put(leakyReluF32(t, float32(n.floatAttr("alpha", 0.01))))
+		}
 		alpha := n.floatAttr("alpha", 0.01)
 		return unaryNode(n, env, func(x float64) float64 {
 			if x >= 0 {
@@ -150,6 +112,9 @@ func (g *Graph) exec(n *Node, env map[string]*Tensor, rng *rand.Rand) error {
 			}
 			hi = float64(v)
 		}
+		if t.Kind == F32 {
+			return put(clipF32(t, float32(lo), float32(hi)))
+		}
 		out := newTensor(t.Kind, t.Shape)
 		for i := 0; i < t.Numel(); i++ {
 			v := t.at(i)
@@ -171,6 +136,9 @@ func (g *Graph) exec(n *Node, env map[string]*Tensor, rng *rand.Rand) error {
 		b, err := get(1)
 		if err != nil {
 			return err
+		}
+		if r, ok := compareF32(n.Op, a, b); ok {
+			return put(r)
 		}
 		var fn func(float64, float64) bool
 		switch n.Op {
@@ -201,6 +169,9 @@ func (g *Graph) exec(n *Node, env map[string]*Tensor, rng *rand.Rand) error {
 		y, err := get(2)
 		if err != nil {
 			return err
+		}
+		if r, ok := whereF32(c, x, y); ok {
+			return put(r)
 		}
 		return put(where(c, x, y))
 

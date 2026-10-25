@@ -33,6 +33,18 @@ func padNode(n *Node, env map[string]*Tensor) error {
 		}
 	}
 	out := newTensor(x.Kind, outShape)
+	if x.Kind == F32 && rank >= 1 {
+		inner := x.Shape[rank-1]
+		rows := 1
+		for _, d := range x.Shape[:rank-1] {
+			rows *= d
+		}
+		outLen := outShape[rank-1]
+		if padLastAxisF32(out.F, x.F, rows, inner, outLen, before[rank-1], mode, cval) {
+			env[n.Out[0]] = out
+			return nil
+		}
+	}
 	xs := strides(x.Shape)
 	os := strides(outShape)
 	pos := make([]int, rank)
@@ -78,6 +90,46 @@ func padNode(n *Node, env map[string]*Tensor) error {
 	_ = os
 	env[n.Out[0]] = out
 	return nil
+}
+
+// padLastAxisF32 pads only the innermost axis of a tensor, one contiguous row
+// at a time. It reports whether it handled the pad.
+func padLastAxisF32(dst, src []float32, rows, inner, outLen, before int, mode string, cval float32) bool {
+	after := outLen - inner - before
+	if after < 0 || rows*inner != len(src) || rows*outLen != len(dst) {
+		return false
+	}
+	switch mode {
+	case "constant", "reflect", "edge":
+	default:
+		return false
+	}
+	for r := 0; r < rows; r++ {
+		s := src[r*inner : (r+1)*inner]
+		d := dst[r*outLen : (r+1)*outLen]
+		for j := 0; j < before; j++ {
+			switch mode {
+			case "constant":
+				d[j] = cval
+			case "reflect":
+				d[j] = s[reflectIndex(j-before, inner)]
+			default:
+				d[j] = s[0]
+			}
+		}
+		copy(d[before:before+inner], s)
+		for j := 0; j < after; j++ {
+			switch mode {
+			case "constant":
+				d[before+inner+j] = cval
+			case "reflect":
+				d[before+inner+j] = s[reflectIndex(inner+j, inner)]
+			default:
+				d[before+inner+j] = s[inner-1]
+			}
+		}
+	}
+	return true
 }
 
 func reflectIndex(i, n int) int {
@@ -142,6 +194,12 @@ func resizeNode(n *Node, env map[string]*Tensor) error {
 		}
 	}
 	out := newTensor(x.Kind, outShape)
+	if x.Kind == F32 {
+		if resizeNearestLastAxis(out.F, x.F, x.Shape, outShape, scales, sizes, nearestMode) {
+			env[n.Out[0]] = out
+			return nil
+		}
+	}
 	xs := strides(x.Shape)
 	pos := make([]int, rank)
 	srcIdx := make([]int, rank)
@@ -191,6 +249,85 @@ func resizeNode(n *Node, env map[string]*Tensor) error {
 	}
 	env[n.Out[0]] = out
 	return nil
+}
+
+// resizeNearestLastAxis handles the graph's nearest-neighbour upsampling: only
+// the innermost axis changes size, so the source index per output column is
+// computed once and every row is a gather along it.
+func resizeNearestLastAxis(dst, src []float32, inShape, outShape []int, scales []float32, sizes []int, nearestMode string) bool {
+	rank := len(inShape)
+	if rank == 0 {
+		return false
+	}
+	for i := 0; i < rank-1; i++ {
+		if outShape[i] != inShape[i] {
+			return false
+		}
+	}
+	inLen, outLen := inShape[rank-1], outShape[rank-1]
+	rows := len(src) / inLen
+	if rows*outLen != len(dst) {
+		return false
+	}
+	var scale float64
+	if sizes != nil {
+		scale = float64(inLen) / float64(outLen)
+	} else {
+		if scales[rank-1] <= 0 {
+			return false
+		}
+		scale = 1 / float64(scales[rank-1])
+	}
+	// Integer repeat factor: emit each source element `rep` times.
+	if scale*float64(outLen) == float64(inLen) {
+		rep := float64(inLen) / float64(outLen)
+		if rep == math.Trunc(rep) && rep >= 1 {
+			n := int(rep)
+			for r := 0; r < rows; r++ {
+				s := src[r*inLen : (r+1)*inLen]
+				d := dst[r*outLen : (r+1)*outLen]
+				for i, v := range s {
+					for j := 0; j < n; j++ {
+						d[i*n+j] = v
+					}
+				}
+			}
+			return true
+		}
+	}
+	idx := make([]int, outLen)
+	for j := range idx {
+		v := float64(j) * scale
+		var k int
+		switch nearestMode {
+		case "round_prefer_floor":
+			k = int(math.Floor(v + 0.5))
+			if math.Abs(v-math.Floor(v)-0.5) < 1e-9 {
+				k = int(math.Floor(v))
+			}
+		case "round_prefer_ceil":
+			k = int(math.Floor(v + 0.5))
+		case "ceil":
+			k = int(math.Ceil(v))
+		default:
+			k = int(math.Floor(v))
+		}
+		if k < 0 {
+			k = 0
+		}
+		if k >= inLen {
+			k = inLen - 1
+		}
+		idx[j] = k
+	}
+	for r := 0; r < rows; r++ {
+		s := src[r*inLen : (r+1)*inLen]
+		d := dst[r*outLen : (r+1)*outLen]
+		for j, k := range idx {
+			d[j] = s[k]
+		}
+	}
+	return true
 }
 
 func randomUniformLikeNode(n *Node, env map[string]*Tensor, rng *rand.Rand, override *float32) error {
