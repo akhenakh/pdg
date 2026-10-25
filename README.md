@@ -10,7 +10,7 @@ runtime, no ONNX Runtime, no model server, no GPU.
   the core model/lexicons)
 * streaming output; playback starts in tens of milliseconds with a streaming player
 * Go 1.27 SIMD inference, scalar fallback available
-* ~30× realtime on a desktop CPU
+* ~50–70× realtime on a desktop CPU
 
 The model is **Paradee v2g**, the smallest/fastest release.
 
@@ -172,7 +172,9 @@ text ──► misaki-lite G2P ──► phoneme ids ──► Paradee v2g graph
 * **`internal/engine`** is a small executor for the ~50 ONNX ops used:
   MatMul/Gemm, grouped and depthwise 1-D Conv/ConvTranspose, LayerNorm,
   InstanceNorm, Softmax, Resize, Pad, CumSum, Gather, Slice, the shape
-  algebra, and the DSP head. No cgo.
+  algebra, and the DSP head. No cgo. Float32 tensors stay in float32: the hot
+  elementwise and shape ops have dedicated kernels instead of a generic
+  float64 loop.
 * **`internal/phonemize`** is a Go port of `misaki-lite` from the Paradee web
   bundle: gold/silver lexicons, stress rules, stemming, numbers, currency,
   tokenizer and subtoken groups. For words outside the lexicons it uses
@@ -231,20 +233,23 @@ token ids).
 
 ## Performance
 
-Measured on one AMD Ryzen 9 7900X, CPU only:
+Measured on one AMD Ryzen 9 7900X, CPU only (end to end, including G2P and
+WAV writing):
 
 | | scalar | Go 1.27 SIMD |
 |---|---|---|
-| throughput, 4.3 s sentence | ~23× realtime | ~30× realtime |
-| first audio, short first sentence | ~60–170 ms | ~50–130 ms |
-| first audio, one 30 s sentence | ~1.1 s | ~0.9 s |
+| throughput, one 3.6 s sentence | ~50× realtime | ~62× realtime |
+| throughput, one 41 s sentence | ~59× realtime | ~67× realtime |
+| first audio, short first sentence | ~30 ms | ~24 ms |
+| first audio, one 41 s sentence | ~465 ms | ~358 ms |
 | model + lexicons load | ~15 ms | ~15 ms |
 | binary | ~21 MB | ~21 MB (28 MB with `espeakwasm`) |
 
 The first-sound number is dominated by the sentence-global prefix (text side,
 durations, ConvNeXt trunk), not by the decoder head. Long single sentences
 therefore take longer to start than paragraphs, where the first sentence is
-usually short; the decoder head itself streams in 150-sample subframes.
+usually short; the decoder head itself streams in 150-sample subframes, so once
+the prefix is done a chunk costs a fraction of a millisecond.
 
 ## Streaming
 
@@ -265,23 +270,29 @@ chunks 24 frames (0.3 s) by default.
 
 `pdg` (or `pdg -play`) pipes 16-bit PCM straight into `pw-play`/`pw-cat`/`paplay`/
 `aplay`/`ffplay` as chunks arrive (macOS `afplay` and Windows PowerShell are
-buffered fallbacks); `-o -` writes a streaming WAV. The decoder
-head is already independent of sentence length; the next latency step is
-chunking the trunk as well, plus more SIMD in the elementwise ops.
+buffered fallbacks); `-o -` writes a streaming WAV. The decoder head is already
+independent of sentence length; the next latency step is chunking the trunk as
+well, plus fusing adjacent elementwise nodes so their intermediates never hit
+memory.
 
 ## SIMD
 
 The hot inference kernels have two implementations selected at build time:
 
-* `simd` build (`GOEXPERIMENT=simd`, Go 1.27): vectorized `matmul2D`,
-  depthwise convolution, and group-1 convolution using `simd.Float32s`. On
-  amd64 this uses AVX/AVX2/AVX-512 when available, NEON on arm64, and the
-  package's portable emulation elsewhere.
+* `simd` build (`GOEXPERIMENT=simd`, Go 1.27): vectorized `matmul2D`
+  (register-blocked over output columns), depthwise convolution, group-1
+  convolution, and the binary elementwise ops, using `simd.Float32s`. On amd64
+  this uses AVX/AVX-512 when available, NEON on arm64, and the package's
+  portable emulation elsewhere.
 * scalar build (no experiment): the same loops in portable Go.
 
-`simd` kernels are 3–6× faster in isolation; end-to-end the 30 s sentence
-improves by ~1.2×, with the rest of the time going to elementwise ops and
-memory traffic. `GODEBUG=simd=0` forces emulation at runtime.
+The `simd` build is ~1.4× faster end to end than the scalar one; the kernels
+are 3–6× faster in isolation, and the rest of the time is arithmetic latency in
+the transcendental ops (`Erf` in GELU, `Sin` in the harmonic source) plus the
+float32 tensors themselves. Both builds share the same algorithmic fast paths:
+float32 elementwise kernels with the broadcast pattern resolved once per node,
+blocked matmul, and contiguous-run shape ops (`Transpose`, `Pad`, `Slice`,
+`Resize`, `Expand`). `GODEBUG=simd=0` forces emulation at runtime.
 
 ## Why not ncnn
 
