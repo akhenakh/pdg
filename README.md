@@ -245,8 +245,10 @@ WAV writing):
 | model + lexicons load | ~15 ms | ~15 ms |
 | binary | ~21 MB | ~21 MB (28 MB with `espeakwasm`) |
 
-Long single sentences are dominated by the sentence-global prefix, which is
-load-bound rather than FMA-bound, so there the two builds converge. On an
+Long single sentences are dominated by the sentence-global prefix, and its
+cost sits mostly in code the two builds share: float64 `Erf`/`Sin`/`Cos`
+(~39% of prefix time) and the portable shape ops, against ~19% matmul/conv,
+so scalar and SIMD converge there. On an
 Apple M1 Pro (8 cores, 6P+2E) the 4.3 s reference sentence runs at ~53×
 (SIMD) and ~38× (scalar): four NEON lanes instead of sixteen AVX-512 ones.
 Both builds claim parallel work dynamically, which matters there — a static
