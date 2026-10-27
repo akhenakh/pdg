@@ -7,12 +7,30 @@ import (
 )
 
 func padNode(n *Node, env map[string]*Tensor) error {
-	x := env[n.In[0]]
-	padsT := env[n.In[1]]
+	x, err := requiredInput(n, env, 0)
+	if err != nil {
+		return err
+	}
+	padsT, err := requiredInput(n, env, 1)
+	if err != nil {
+		return err
+	}
 	if padsT.Kind != I64 || len(padsT.I) != 2*len(x.Shape) {
 		return fmt.Errorf("Pad: pads must be int64 with %d values, got %v", 2*len(x.Shape), padsT.Shape)
 	}
 	mode := n.stringAttr("mode", "constant")
+	switch mode {
+	case "constant", "reflect", "edge":
+	default:
+		return fmt.Errorf("Pad: unsupported mode %q", mode)
+	}
+	if mode != "constant" {
+		for _, d := range x.Shape {
+			if d == 0 {
+				return fmt.Errorf("Pad: %s mode needs non-empty input axes", mode)
+			}
+		}
+	}
 	var cval float32
 	if len(n.In) > 2 && n.In[2] != "" {
 		v, err := scalarF32(env[n.In[2]])
@@ -27,6 +45,9 @@ func padNode(n *Node, env map[string]*Tensor) error {
 	for i := 0; i < rank; i++ {
 		before[i] = int(padsT.I[i])
 		after := int(padsT.I[rank+i])
+		if before[i] < 0 || after < 0 {
+			return fmt.Errorf("Pad: negative padding is not supported")
+		}
 		outShape[i] = x.Shape[i] + before[i] + after
 		if outShape[i] < 0 {
 			return fmt.Errorf("Pad: negative output dimension")
@@ -46,7 +67,6 @@ func padNode(n *Node, env map[string]*Tensor) error {
 		}
 	}
 	xs := strides(x.Shape)
-	os := strides(outShape)
 	pos := make([]int, rank)
 	for i := 0; i < out.Numel(); i++ {
 		off := 0
@@ -87,7 +107,6 @@ func padNode(n *Node, env map[string]*Tensor) error {
 			pos[d] = 0
 		}
 	}
-	_ = os
 	env[n.Out[0]] = out
 	return nil
 }
@@ -133,7 +152,7 @@ func padLastAxisF32(dst, src []float32, rows, inner, outLen, before int, mode st
 }
 
 func reflectIndex(i, n int) int {
-	if n == 1 {
+	if n <= 1 {
 		return 0
 	}
 	period := 2 * (n - 1)
@@ -148,31 +167,52 @@ func reflectIndex(i, n int) int {
 }
 
 func resizeNode(n *Node, env map[string]*Tensor) error {
-	x := env[n.In[0]]
+	x, err := requiredInput(n, env, 0)
+	if err != nil {
+		return err
+	}
 	rank := len(x.Shape)
 	var scales []float32
 	var sizes []int
 	if len(n.In) > 2 && n.In[2] != "" {
-		t := env[n.In[2]]
+		t, err := requiredInput(n, env, 2)
+		if err != nil {
+			return err
+		}
 		if t.Numel() != rank {
 			return fmt.Errorf("Resize: %d scales for rank %d", t.Numel(), rank)
 		}
 		scales = make([]float32, rank)
 		for i := range scales {
-			if t.Kind == F32 {
+			switch t.Kind {
+			case F32:
 				scales[i] = t.F[i]
-			} else {
-				scales[i] = float32(t.I[i])
+			case F64:
+				scales[i] = float32(t.F64[i])
+			default:
+				return fmt.Errorf("Resize: scales must be float")
+			}
+			if !(scales[i] > 0) || math.IsInf(float64(scales[i]), 0) {
+				return fmt.Errorf("Resize: invalid scale %v", scales[i])
 			}
 		}
 	} else if len(n.In) > 3 && n.In[3] != "" {
-		t := env[n.In[3]]
+		t, err := requiredInput(n, env, 3)
+		if err != nil {
+			return err
+		}
+		if t.Kind != I64 {
+			return fmt.Errorf("Resize: sizes must be int64")
+		}
 		if t.Numel() != rank {
 			return fmt.Errorf("Resize: %d sizes for rank %d", t.Numel(), rank)
 		}
 		sizes = make([]int, rank)
 		for i := range sizes {
 			sizes[i] = int(t.I[i])
+			if sizes[i] < 1 {
+				return fmt.Errorf("Resize: sizes must be positive, got %d", sizes[i])
+			}
 		}
 	} else {
 		return fmt.Errorf("Resize: neither scales nor sizes given")
@@ -186,12 +226,23 @@ func resizeNode(n *Node, env map[string]*Tensor) error {
 	for i := 0; i < rank; i++ {
 		if sizes != nil {
 			outShape[i] = sizes[i]
-		} else {
-			outShape[i] = int(math.Floor(float64(float32(x.Shape[i]) * scales[i])))
-			if outShape[i] < 1 {
-				outShape[i] = 1
-			}
+			continue
 		}
+		if x.Shape[i] == 0 {
+			outShape[i] = 0
+			continue
+		}
+		outShape[i] = int(math.Floor(float64(float32(x.Shape[i]) * scales[i])))
+		if outShape[i] < 1 {
+			outShape[i] = 1
+		}
+	}
+	if x.Numel() == 0 {
+		if numel(outShape) != 0 {
+			return fmt.Errorf("Resize: cannot resize empty tensor %v to %v", x.Shape, outShape)
+		}
+		env[n.Out[0]] = newTensor(x.Kind, outShape)
+		return nil
 	}
 	out := newTensor(x.Kind, outShape)
 	if x.Kind == F32 {
@@ -201,17 +252,19 @@ func resizeNode(n *Node, env map[string]*Tensor) error {
 		}
 	}
 	xs := strides(x.Shape)
+	ratio := make([]float64, rank)
+	for d := range ratio {
+		if sizes != nil {
+			ratio[d] = float64(x.Shape[d]) / float64(outShape[d])
+		} else {
+			ratio[d] = 1 / float64(scales[d])
+		}
+	}
 	pos := make([]int, rank)
 	srcIdx := make([]int, rank)
 	for i := 0; i < out.Numel(); i++ {
 		for d := 0; d < rank; d++ {
-			var s float64
-			if sizes != nil {
-				s = float64(x.Shape[d]) / float64(outShape[d])
-			} else {
-				s = 1 / float64(scales[d])
-			}
-			v := float64(pos[d]) * s
+			v := float64(pos[d]) * ratio[d]
 			switch nearestMode {
 			case "floor":
 				srcIdx[d] = int(math.Floor(v))
@@ -265,6 +318,9 @@ func resizeNearestLastAxis(dst, src []float32, inShape, outShape []int, scales [
 		}
 	}
 	inLen, outLen := inShape[rank-1], outShape[rank-1]
+	if inLen <= 0 || outLen <= 0 {
+		return false
+	}
 	rows := len(src) / inLen
 	if rows*outLen != len(dst) {
 		return false

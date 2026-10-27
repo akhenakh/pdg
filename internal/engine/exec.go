@@ -6,6 +6,18 @@ import (
 	"math/rand/v2"
 )
 
+// requiredInput returns input i, which the op cannot run without.
+func requiredInput(n *Node, env map[string]*Tensor, i int) (*Tensor, error) {
+	if i >= len(n.In) || n.In[i] == "" {
+		return nil, fmt.Errorf("%s: missing input %d", n.Op, i)
+	}
+	t, ok := env[n.In[i]]
+	if !ok || t == nil {
+		return nil, fmt.Errorf("%s: input %q is not available", n.Op, n.In[i])
+	}
+	return t, nil
+}
+
 // exec runs one node. env holds every live tensor by name.
 func (g *Graph) exec(n *Node, env map[string]*Tensor, rng *rand.Rand) error {
 	get := func(i int) (*Tensor, error) {
@@ -18,16 +30,17 @@ func (g *Graph) exec(n *Node, env map[string]*Tensor, rng *rand.Rand) error {
 		}
 		return t, nil
 	}
-	t0 := func() (*Tensor, error) {
-		t, err := get(0)
+	need := func(i int) (*Tensor, error) {
+		t, err := get(i)
 		if err != nil {
 			return nil, err
 		}
 		if t == nil {
-			return nil, fmt.Errorf("missing input 0")
+			return nil, fmt.Errorf("%s: missing input %d", n.Op, i)
 		}
 		return t, nil
 	}
+	t0 := func() (*Tensor, error) { return need(0) }
 	put := func(t *Tensor) error {
 		if len(n.Out) != 1 {
 			return fmt.Errorf("expected 1 output, got %d", len(n.Out))
@@ -38,11 +51,11 @@ func (g *Graph) exec(n *Node, env map[string]*Tensor, rng *rand.Rand) error {
 
 	switch n.Op {
 	case "Add", "Sub", "Mul", "Div":
-		a, err := get(0)
+		a, err := need(0)
 		if err != nil {
 			return err
 		}
-		b, err := get(1)
+		b, err := need(1)
 		if err != nil {
 			return err
 		}
@@ -129,11 +142,11 @@ func (g *Graph) exec(n *Node, env map[string]*Tensor, rng *rand.Rand) error {
 		return put(out)
 
 	case "Equal", "Less", "Greater", "GreaterOrEqual":
-		a, err := get(0)
+		a, err := need(0)
 		if err != nil {
 			return err
 		}
-		b, err := get(1)
+		b, err := need(1)
 		if err != nil {
 			return err
 		}
@@ -158,22 +171,26 @@ func (g *Graph) exec(n *Node, env map[string]*Tensor, rng *rand.Rand) error {
 		return put(r)
 
 	case "Where":
-		c, err := get(0)
+		c, err := need(0)
 		if err != nil {
 			return err
 		}
-		x, err := get(1)
+		x, err := need(1)
 		if err != nil {
 			return err
 		}
-		y, err := get(2)
+		y, err := need(2)
 		if err != nil {
 			return err
 		}
 		if r, ok := whereF32(c, x, y); ok {
 			return put(r)
 		}
-		return put(where(c, x, y))
+		r, err := where(c, x, y)
+		if err != nil {
+			return err
+		}
+		return put(r)
 
 	case "Cast":
 		t, err := t0()
@@ -181,7 +198,7 @@ func (g *Graph) exec(n *Node, env map[string]*Tensor, rng *rand.Rand) error {
 			return err
 		}
 		to := n.intAttr("to", 1)
-		out := &Tensor{Shape: append([]int(nil), t.Shape...)}
+		var out *Tensor
 		switch to {
 		case 1, 10: // float32, float16
 			out = newTensor(F32, t.Shape)
@@ -204,7 +221,7 @@ func (g *Graph) exec(n *Node, env map[string]*Tensor, rng *rand.Rand) error {
 		return put(out)
 
 	case "Shape":
-		return shapeNode(g, n, env)
+		return shapeNode(n, env)
 	case "Reshape":
 		return reshapeNode(n, env)
 	case "Transpose":
@@ -287,13 +304,14 @@ func unaryNode(n *Node, env map[string]*Tensor, fn func(float64) float64) error 
 	return nil
 }
 
-func where(c, x, y *Tensor) *Tensor {
+func where(c, x, y *Tensor) (*Tensor, error) {
 	shape, err := broadcastShape(x.Shape, y.Shape)
 	if err != nil {
-		shape = x.Shape
+		return nil, err
 	}
-	if s, err := broadcastShape(shape, c.Shape); err == nil {
-		shape = s
+	shape, err = broadcastShape(shape, c.Shape)
+	if err != nil {
+		return nil, err
 	}
 	out := newTensor(x.Kind, shape)
 	sc := broadcastStrides(c.Shape, shape)
@@ -320,5 +338,5 @@ func where(c, x, y *Tensor) *Tensor {
 			idx[d] = 0
 		}
 	}
-	return out
+	return out, nil
 }

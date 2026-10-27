@@ -197,7 +197,7 @@ func (g *Graph) Run(inputs map[string]*Tensor, seed uint64) (map[string]*Tensor,
 	for k, v := range inputs {
 		// The caller owns these buffers (and may reuse the same tensors for
 		// the next Run), so they must never be recycled.
-		v.shared = true
+		v.shared.Store(true)
 		env[k] = v
 	}
 	rng := rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))

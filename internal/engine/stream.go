@@ -46,7 +46,7 @@ func (g *Graph) Prepare(inputs map[string]*Tensor, seed uint64) (*StreamState, e
 		env[k] = v
 	}
 	for k, v := range inputs {
-		v.shared = true // caller-owned, see Graph.Run
+		v.shared.Store(true) // caller-owned, see Graph.Run
 		env[k] = v
 	}
 	rng := rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))

@@ -6,8 +6,14 @@ import (
 )
 
 func matmulNode(n *Node, env map[string]*Tensor) error {
-	a := env[n.In[0]]
-	b := env[n.In[1]]
+	a, err := requiredInput(n, env, 0)
+	if err != nil {
+		return err
+	}
+	b, err := requiredInput(n, env, 1)
+	if err != nil {
+		return err
+	}
 	if a.Kind != F32 || b.Kind != F32 {
 		return fmt.Errorf("MatMul needs float32 inputs")
 	}
@@ -72,8 +78,17 @@ func matmulNode(n *Node, env map[string]*Tensor) error {
 }
 
 func gemmNode(n *Node, env map[string]*Tensor) error {
-	a := env[n.In[0]]
-	b := env[n.In[1]]
+	a, err := requiredInput(n, env, 0)
+	if err != nil {
+		return err
+	}
+	b, err := requiredInput(n, env, 1)
+	if err != nil {
+		return err
+	}
+	if a.Kind != F32 || b.Kind != F32 {
+		return fmt.Errorf("Gemm needs float32 inputs")
+	}
 	alpha := float32(n.floatAttr("alpha", 1))
 	beta := float32(n.floatAttr("beta", 1))
 	transA := n.intAttr("transA", 0) != 0
@@ -95,7 +110,28 @@ func gemmNode(n *Node, env map[string]*Tensor) error {
 	out := newF32(M, N)
 	clear(out.F)
 	doRows := func(ilo, ihi int) {
+		if transB {
+			for i := ilo; i < ihi; i++ {
+				orow := out.F[i*N : (i+1)*N]
+				for k := 0; k < K; k++ {
+					var av float32
+					if transA {
+						av = a.F[k*M+i]
+					} else {
+						av = a.F[i*K+k]
+					}
+					if av == 0 {
+						continue
+					}
+					for j, ov := range orow {
+						orow[j] = ov + av*b.F[j*K2+k]
+					}
+				}
+			}
+			return
+		}
 		for i := ilo; i < ihi; i++ {
+			orow := out.F[i*N : (i+1)*N]
 			for k := 0; k < K; k++ {
 				var av float32
 				if transA {
@@ -106,14 +142,8 @@ func gemmNode(n *Node, env map[string]*Tensor) error {
 				if av == 0 {
 					continue
 				}
-				for j := 0; j < N; j++ {
-					var bv float32
-					if transB {
-						bv = b.F[j*K2+k]
-					} else {
-						bv = b.F[k*N+j]
-					}
-					out.F[i*N+j] += av * bv
+				for j, bv := range b.F[k*N : (k+1)*N] {
+					orow[j] += av * bv
 				}
 			}
 		}
@@ -128,25 +158,44 @@ func gemmNode(n *Node, env map[string]*Tensor) error {
 			out.F[i] *= alpha
 		}
 	}
-	if len(n.In) > 2 && n.In[2] != "" {
-		c := env[n.In[2]]
-		for i := 0; i < M; i++ {
-			for j := 0; j < N; j++ {
-				// C is broadcast over the output: scalar, [N] or [M,N].
-				var cv float64
-				switch len(c.Shape) {
-				case 0:
-					cv = c.at(0)
-				case 1:
-					if c.Shape[0] == N {
-						cv = c.at(j)
-					} else {
-						cv = c.at(0)
-					}
-				default:
-					cv = c.at(i*N + j)
+	if beta != 0 && len(n.In) > 2 && n.In[2] != "" {
+		c, err := requiredInput(n, env, 2)
+		if err != nil {
+			return err
+		}
+		shape := []int{M, N}
+		bs, err := broadcastShape(c.Shape, shape)
+		if err != nil || !sameShape(bs, shape) {
+			return fmt.Errorf("Gemm: C shape %v does not broadcast to %v", c.Shape, shape)
+		}
+		st := broadcastStrides(c.Shape, shape)
+		switch {
+		case st[0] == 0 && st[1] == 0: // scalar
+			v := beta * float32(c.at(0))
+			for i := range out.F {
+				out.F[i] += v
+			}
+		case st[0] == 0 && st[1] == 1: // one value per column
+			for i := 0; i < M; i++ {
+				orow := out.F[i*N : (i+1)*N]
+				for j := range orow {
+					orow[j] += beta * float32(c.at(j))
 				}
-				out.F[i*N+j] += beta * float32(cv)
+			}
+		case st[0] == 1 && st[1] == 0: // one value per row
+			for i := 0; i < M; i++ {
+				v := beta * float32(c.at(i))
+				orow := out.F[i*N : (i+1)*N]
+				for j := range orow {
+					orow[j] += v
+				}
+			}
+		default: // full [M,N]
+			for i := 0; i < M; i++ {
+				orow := out.F[i*N : (i+1)*N]
+				for j := range orow {
+					orow[j] += beta * float32(c.at(i*N+j))
+				}
 			}
 		}
 	}
@@ -155,8 +204,17 @@ func gemmNode(n *Node, env map[string]*Tensor) error {
 }
 
 func convNode(n *Node, env map[string]*Tensor) error {
-	x := env[n.In[0]]
-	w := env[n.In[1]]
+	x, err := requiredInput(n, env, 0)
+	if err != nil {
+		return err
+	}
+	w, err := requiredInput(n, env, 1)
+	if err != nil {
+		return err
+	}
+	if x.Kind != F32 || w.Kind != F32 {
+		return fmt.Errorf("Conv needs float32 inputs")
+	}
 	if len(x.Shape) != 3 {
 		return fmt.Errorf("Conv: only 1-D convolutions are supported, got %v", x.Shape)
 	}
@@ -165,7 +223,13 @@ func convNode(n *Node, env map[string]*Tensor) error {
 	}
 	var bias *Tensor
 	if len(n.In) > 2 && n.In[2] != "" {
-		bias = env[n.In[2]]
+		bias, err = requiredInput(n, env, 2)
+		if err != nil {
+			return err
+		}
+		if bias.Kind != F32 {
+			return fmt.Errorf("Conv needs float32 bias")
+		}
 	}
 	N, C, L := x.Shape[0], x.Shape[1], x.Shape[2]
 	M, Cg, K := w.Shape[0], w.Shape[1], w.Shape[2]
@@ -182,8 +246,14 @@ func convNode(n *Node, env map[string]*Tensor) error {
 	if p := n.intsAttr("pads"); len(p) == 2 {
 		padL, padR = p[0], p[1]
 	}
+	if group < 1 || stride < 1 || dilation < 1 || K < 1 {
+		return fmt.Errorf("Conv: invalid group/strides/dilations/kernel")
+	}
 	if C != Cg*group || M%group != 0 {
 		return fmt.Errorf("Conv: C=%d group=%d weight=%v", C, group, w.Shape)
+	}
+	if bias != nil && bias.Numel() != M {
+		return fmt.Errorf("Conv: bias has %d values for %d output channels", bias.Numel(), M)
 	}
 	Lout := (L+padL+padR-dilation*(K-1)-1)/stride + 1
 	if Lout < 0 {
@@ -230,7 +300,7 @@ func convNode(n *Node, env map[string]*Tensor) error {
 				if bias != nil {
 					bv = bias.F[oc]
 				}
-				obase := oc * Lout
+				obase := (nn*M + oc) * Lout
 				for o := 0; o < Lout; o++ {
 					sum := bv
 					xpos := o*stride - padL
@@ -259,14 +329,29 @@ func convNode(n *Node, env map[string]*Tensor) error {
 }
 
 func convTransposeNode(n *Node, env map[string]*Tensor) error {
-	x := env[n.In[0]]
-	w := env[n.In[1]]
+	x, err := requiredInput(n, env, 0)
+	if err != nil {
+		return err
+	}
+	w, err := requiredInput(n, env, 1)
+	if err != nil {
+		return err
+	}
+	if x.Kind != F32 || w.Kind != F32 {
+		return fmt.Errorf("ConvTranspose needs float32 inputs")
+	}
 	if len(x.Shape) != 3 || len(w.Shape) != 3 {
 		return fmt.Errorf("ConvTranspose: only 1-D is supported")
 	}
 	var bias *Tensor
 	if len(n.In) > 2 && n.In[2] != "" {
-		bias = env[n.In[2]]
+		bias, err = requiredInput(n, env, 2)
+		if err != nil {
+			return err
+		}
+		if bias.Kind != F32 {
+			return fmt.Errorf("ConvTranspose needs float32 bias")
+		}
 	}
 	N, Cin, L := x.Shape[0], x.Shape[1], x.Shape[2]
 	_, CoutG, K := w.Shape[0], w.Shape[1], w.Shape[2]
@@ -287,10 +372,16 @@ func convTransposeNode(n *Node, env map[string]*Tensor) error {
 	if p := n.intsAttr("output_padding"); len(p) > 0 {
 		opad = p[0]
 	}
+	if group < 1 || stride < 1 || dilation < 1 || K < 1 {
+		return fmt.Errorf("ConvTranspose: invalid group/strides/dilations/kernel")
+	}
 	if Cin%group != 0 {
 		return fmt.Errorf("ConvTranspose: Cin=%d group=%d", Cin, group)
 	}
 	Cout := CoutG * group
+	if bias != nil && bias.Numel() != Cout {
+		return fmt.Errorf("ConvTranspose: bias has %d values for %d output channels", bias.Numel(), Cout)
+	}
 	Lout := (L-1)*stride - padL - padR + dilation*(K-1) + opad + 1
 	if Lout < 0 {
 		return fmt.Errorf("ConvTranspose: negative output length")
@@ -335,9 +426,21 @@ func convTransposeNode(n *Node, env map[string]*Tensor) error {
 }
 
 func instanceNormNode(n *Node, env map[string]*Tensor) error {
-	x := env[n.In[0]]
-	scale := env[n.In[1]]
-	bias := env[n.In[2]]
+	x, err := requiredInput(n, env, 0)
+	if err != nil {
+		return err
+	}
+	scale, err := requiredInput(n, env, 1)
+	if err != nil {
+		return err
+	}
+	bias, err := requiredInput(n, env, 2)
+	if err != nil {
+		return err
+	}
+	if x.Kind != F32 || scale.Kind != F32 || bias.Kind != F32 {
+		return fmt.Errorf("InstanceNormalization needs float32 inputs")
+	}
 	eps := n.floatAttr("epsilon", 1e-5)
 	if len(x.Shape) < 3 {
 		return fmt.Errorf("InstanceNormalization needs rank >= 3")
@@ -380,11 +483,26 @@ func instanceNormNode(n *Node, env map[string]*Tensor) error {
 }
 
 func layerNormNode(n *Node, env map[string]*Tensor) error {
-	x := env[n.In[0]]
-	scale := env[n.In[1]]
+	x, err := requiredInput(n, env, 0)
+	if err != nil {
+		return err
+	}
+	scale, err := requiredInput(n, env, 1)
+	if err != nil {
+		return err
+	}
+	if x.Kind != F32 || scale.Kind != F32 {
+		return fmt.Errorf("LayerNormalization needs float32 inputs")
+	}
 	var bias *Tensor
 	if len(n.In) > 2 && n.In[2] != "" {
-		bias = env[n.In[2]]
+		bias, err = requiredInput(n, env, 2)
+		if err != nil {
+			return err
+		}
+		if bias.Kind != F32 {
+			return fmt.Errorf("LayerNormalization needs float32 bias")
+		}
 	}
 	axis := n.intAttr("axis", -1)
 	if axis < 0 {
@@ -436,7 +554,13 @@ func layerNormNode(n *Node, env map[string]*Tensor) error {
 }
 
 func softmaxNode(n *Node, env map[string]*Tensor) error {
-	x := env[n.In[0]]
+	x, err := requiredInput(n, env, 0)
+	if err != nil {
+		return err
+	}
+	if x.Kind != F32 {
+		return fmt.Errorf("Softmax needs float32 input")
+	}
 	axis := n.intAttr("axis", -1)
 	if axis < 0 {
 		axis += len(x.Shape)
@@ -481,39 +605,106 @@ func softmaxNode(n *Node, env map[string]*Tensor) error {
 	return nil
 }
 
-// lstmNode implements ONNX LSTM (layout=0, bidirectional, no peepholes).
+// lstmNode implements ONNX LSTM (layout=0, no peepholes, no sequence_lens).
 func lstmNode(n *Node, env map[string]*Tensor) error {
-	x := env[n.In[0]] // [T, batch, input]
-	w := env[n.In[1]] // [dirs, 4H, input]
-	r := env[n.In[2]] // [dirs, 4H, H]
+	x, err := requiredInput(n, env, 0) // [T, batch, input]
+	if err != nil {
+		return err
+	}
+	w, err := requiredInput(n, env, 1) // [dirs, 4H, input]
+	if err != nil {
+		return err
+	}
+	r, err := requiredInput(n, env, 2) // [dirs, 4H, H]
+	if err != nil {
+		return err
+	}
+	if x.Kind != F32 || w.Kind != F32 || r.Kind != F32 {
+		return fmt.Errorf("LSTM needs float32 inputs")
+	}
 	var b *Tensor
 	if len(n.In) > 3 && n.In[3] != "" {
-		b = env[n.In[3]]
+		b, err = requiredInput(n, env, 3)
+		if err != nil {
+			return err
+		}
+		if b.Kind != F32 {
+			return fmt.Errorf("LSTM needs float32 bias")
+		}
 	}
-	hidden := n.intAttr("hidden_size", 0)
 	if len(x.Shape) != 3 {
 		return fmt.Errorf("LSTM: input must be rank 3, got %v", x.Shape)
 	}
 	T, batch, input := x.Shape[0], x.Shape[1], x.Shape[2]
-	dirs := 1
-	if n.stringAttr("direction", "forward") == "bidirectional" {
+	direction := n.stringAttr("direction", "forward")
+	var dirs int
+	switch direction {
+	case "forward", "reverse":
+		dirs = 1
+	case "bidirectional":
 		dirs = 2
+	default:
+		return fmt.Errorf("LSTM: unsupported direction %q", direction)
 	}
+	if n.intAttr("layout", 0) != 0 {
+		return fmt.Errorf("LSTM: only layout=0 is supported")
+	}
+	if len(n.In) > 4 && n.In[4] != "" {
+		return fmt.Errorf("LSTM: sequence_lens is not supported")
+	}
+	if len(n.In) > 7 && n.In[7] != "" {
+		return fmt.Errorf("LSTM: peepholes are not supported")
+	}
+	if _, ok := n.attr("clip"); ok {
+		return fmt.Errorf("LSTM: clip is not supported")
+	}
+	if _, ok := n.attr("activations"); ok {
+		return fmt.Errorf("LSTM: custom activations are not supported")
+	}
+	if len(w.Shape) != 3 || len(r.Shape) != 3 {
+		return fmt.Errorf("LSTM: W and R must be rank 3, got %v and %v", w.Shape, r.Shape)
+	}
+	hidden := n.intAttr("hidden_size", 0)
 	if hidden == 0 {
 		hidden = r.Shape[2]
 	}
+	if hidden < 1 {
+		return fmt.Errorf("LSTM: hidden size must be positive")
+	}
+	if !sameShape(w.Shape, []int{dirs, 4 * hidden, input}) {
+		return fmt.Errorf("LSTM: W shape %v, want %v", w.Shape, []int{dirs, 4 * hidden, input})
+	}
+	if !sameShape(r.Shape, []int{dirs, 4 * hidden, hidden}) {
+		return fmt.Errorf("LSTM: R shape %v, want %v", r.Shape, []int{dirs, 4 * hidden, hidden})
+	}
+	if b != nil && !sameShape(b.Shape, []int{dirs, 8 * hidden}) {
+		return fmt.Errorf("LSTM: B shape %v, want %v", b.Shape, []int{dirs, 8 * hidden})
+	}
 	var h0, c0 *Tensor
+	stateShape := []int{dirs, batch, hidden}
 	if len(n.In) > 5 && n.In[5] != "" {
-		h0 = env[n.In[5]]
+		h0, err = requiredInput(n, env, 5)
+		if err != nil {
+			return err
+		}
+		if h0.Kind != F32 || !sameShape(h0.Shape, stateShape) {
+			return fmt.Errorf("LSTM: initial_h shape %v, want %v", h0.Shape, stateShape)
+		}
 	}
 	if len(n.In) > 6 && n.In[6] != "" {
-		c0 = env[n.In[6]]
+		c0, err = requiredInput(n, env, 6)
+		if err != nil {
+			return err
+		}
+		if c0.Kind != F32 || !sameShape(c0.Shape, stateShape) {
+			return fmt.Errorf("LSTM: initial_c shape %v, want %v", c0.Shape, stateShape)
+		}
 	}
 	Y := newF32(T, dirs, batch, hidden)
 	Yh := newF32(dirs, batch, hidden)
 	Yc := newF32(dirs, batch, hidden)
 	for d := 0; d < dirs; d++ {
-		reverse := d == 1 && dirs == 2
+		reverse := direction == "reverse" || (direction == "bidirectional" && d == 1)
 		H := hidden
 		W := w.F[d*4*H*input:]
 		R := r.F[d*4*H*H:]

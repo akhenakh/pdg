@@ -5,8 +5,11 @@ import (
 	"math"
 )
 
-func shapeNode(g *Graph, n *Node, env map[string]*Tensor) error {
-	t := env[n.In[0]]
+func shapeNode(n *Node, env map[string]*Tensor) error {
+	t, err := requiredInput(n, env, 0)
+	if err != nil {
+		return err
+	}
 	rank := len(t.Shape)
 	start := n.intAttr("start", 0)
 	end := n.intAttr("end", rank)
@@ -34,8 +37,14 @@ func shapeNode(g *Graph, n *Node, env map[string]*Tensor) error {
 }
 
 func reshapeNode(n *Node, env map[string]*Tensor) error {
-	x := env[n.In[0]]
-	st := env[n.In[1]]
+	x, err := requiredInput(n, env, 0)
+	if err != nil {
+		return err
+	}
+	st, err := requiredInput(n, env, 1)
+	if err != nil {
+		return err
+	}
 	if st.Kind != I64 {
 		return fmt.Errorf("shape input must be int64")
 	}
@@ -74,14 +83,15 @@ func reshapeNode(n *Node, env map[string]*Tensor) error {
 	if numel(target) != x.Numel() {
 		return fmt.Errorf("reshape %v to %v changes element count %d -> %d", x.Shape, target, x.Numel(), numel(target))
 	}
-	x.shared = true
-	out := &Tensor{Kind: x.Kind, Shape: target, F: x.F, F64: x.F64, I: x.I, shared: true}
-	env[n.Out[0]] = out
+	env[n.Out[0]] = aliasOf(x, target)
 	return nil
 }
 
 func transposeNode(n *Node, env map[string]*Tensor) error {
-	x := env[n.In[0]]
+	x, err := requiredInput(n, env, 0)
+	if err != nil {
+		return err
+	}
 	rank := len(x.Shape)
 	perm := n.intsAttr("perm")
 	if perm == nil {
@@ -221,10 +231,16 @@ func transpose2D(src, dst []float32, batch, m, n int) {
 }
 
 func squeezeNode(n *Node, env map[string]*Tensor, squeeze bool) error {
-	x := env[n.In[0]]
+	x, err := requiredInput(n, env, 0)
+	if err != nil {
+		return err
+	}
 	var axes []int
 	if len(n.In) > 1 && n.In[1] != "" {
-		at := env[n.In[1]]
+		at, err := requiredInput(n, env, 1)
+		if err != nil {
+			return err
+		}
 		if at.Kind != I64 {
 			return fmt.Errorf("axes must be int64")
 		}
@@ -264,8 +280,7 @@ func squeezeNode(n *Node, env map[string]*Tensor, squeeze bool) error {
 				outShape = append(outShape, d)
 			}
 		}
-		x.shared = true
-		env[n.Out[0]] = &Tensor{Kind: x.Kind, Shape: outShape, F: x.F, F64: x.F64, I: x.I, shared: true}
+		env[n.Out[0]] = aliasOf(x, outShape)
 		return nil
 	}
 	if len(axes) == 0 {
@@ -273,6 +288,7 @@ func squeezeNode(n *Node, env map[string]*Tensor, squeeze bool) error {
 	}
 	outRank := len(x.Shape) + len(axes)
 	ins := make([]int, len(axes))
+	seen := make(map[int]bool, len(axes))
 	for i, a := range axes {
 		if a < 0 {
 			a += outRank
@@ -280,6 +296,10 @@ func squeezeNode(n *Node, env map[string]*Tensor, squeeze bool) error {
 		if a < 0 || a >= outRank {
 			return fmt.Errorf("axis %d out of range for rank %d", a, outRank)
 		}
+		if seen[a] {
+			return fmt.Errorf("duplicate axis %d", a)
+		}
+		seen[a] = true
 		ins[i] = a
 	}
 	for i := 1; i < len(ins); i++ {
@@ -301,8 +321,7 @@ func squeezeNode(n *Node, env map[string]*Tensor, squeeze bool) error {
 			outShape = append(outShape, x.Shape[k])
 		}
 	}
-	x.shared = true
-	env[n.Out[0]] = &Tensor{Kind: x.Kind, Shape: outShape, F: x.F, F64: x.F64, I: x.I, shared: true}
+	env[n.Out[0]] = aliasOf(x, outShape)
 	return nil
 }
 
@@ -311,12 +330,16 @@ func concatNode(n *Node, env map[string]*Tensor) error {
 	var kind Kind
 	var shape []int
 	rank := -1
+	first := true
 	for i, name := range n.In {
 		if name == "" {
 			continue
 		}
-		t := env[name]
-		if i == 0 {
+		t, err := requiredInput(n, env, i)
+		if err != nil {
+			return err
+		}
+		if first {
 			kind = t.Kind
 			rank = len(t.Shape)
 			shape = append([]int(nil), t.Shape...)
@@ -327,21 +350,33 @@ func concatNode(n *Node, env map[string]*Tensor) error {
 				return fmt.Errorf("bad concat axis %d", axis)
 			}
 			shape[axis] = 0
+			first = false
 		}
 		if t.Kind != kind || len(t.Shape) != rank {
 			return fmt.Errorf("concat inputs have inconsistent shapes")
 		}
+		for d := 0; d < rank; d++ {
+			if d != axis && t.Shape[d] != shape[d] {
+				return fmt.Errorf("concat inputs have inconsistent shapes")
+			}
+		}
 		shape[axis] += t.Shape[axis]
+	}
+	if first {
+		return fmt.Errorf("Concat: no inputs")
 	}
 	out := newTensor(kind, shape)
 	inner := numel(shape[axis+1:])
 	outer := numel(shape[:axis])
 	off := 0
-	for _, name := range n.In {
+	for i, name := range n.In {
 		if name == "" {
 			continue
 		}
-		t := env[name]
+		t, err := requiredInput(n, env, i)
+		if err != nil {
+			return err
+		}
 		chunk := t.Shape[axis] * inner
 		for o := 0; o < outer; o++ {
 			copyElems(out, (o*shape[axis]+off)*inner, t, o*chunk, chunk)
@@ -353,7 +388,10 @@ func concatNode(n *Node, env map[string]*Tensor) error {
 }
 
 func splitNode(n *Node, env map[string]*Tensor) error {
-	x := env[n.In[0]]
+	x, err := requiredInput(n, env, 0)
+	if err != nil {
+		return err
+	}
 	axis := n.intAttr("axis", 0)
 	if axis < 0 {
 		axis += len(x.Shape)
@@ -363,7 +401,10 @@ func splitNode(n *Node, env map[string]*Tensor) error {
 	}
 	var sizes []int
 	if len(n.In) > 1 && n.In[1] != "" {
-		st := env[n.In[1]]
+		st, err := requiredInput(n, env, 1)
+		if err != nil {
+			return err
+		}
 		if st.Kind != I64 {
 			return fmt.Errorf("split sizes must be int64")
 		}
@@ -391,6 +432,9 @@ func splitNode(n *Node, env map[string]*Tensor) error {
 	}
 	sum := 0
 	for _, s := range sizes {
+		if s < 0 {
+			return fmt.Errorf("split size %d is negative", s)
+		}
 		sum += s
 	}
 	if sum != x.Shape[axis] {
@@ -415,8 +459,14 @@ func splitNode(n *Node, env map[string]*Tensor) error {
 }
 
 func gatherNode(n *Node, env map[string]*Tensor) error {
-	x := env[n.In[0]]
-	idx := env[n.In[1]]
+	x, err := requiredInput(n, env, 0)
+	if err != nil {
+		return err
+	}
+	idx, err := requiredInput(n, env, 1)
+	if err != nil {
+		return err
+	}
 	axis := n.intAttr("axis", 0)
 	if axis < 0 {
 		axis += len(x.Shape)
@@ -452,14 +502,31 @@ func gatherNode(n *Node, env map[string]*Tensor) error {
 }
 
 func gatherElementsNode(n *Node, env map[string]*Tensor) error {
-	x := env[n.In[0]]
-	idx := env[n.In[1]]
+	x, err := requiredInput(n, env, 0)
+	if err != nil {
+		return err
+	}
+	idx, err := requiredInput(n, env, 1)
+	if err != nil {
+		return err
+	}
+	if idx.Kind != I64 {
+		return fmt.Errorf("indices must be int64")
+	}
 	axis := n.intAttr("axis", 0)
 	if axis < 0 {
 		axis += len(x.Shape)
 	}
+	if axis < 0 || axis >= len(x.Shape) {
+		return fmt.Errorf("bad gather axis %d", axis)
+	}
 	if len(idx.Shape) != len(x.Shape) {
 		return fmt.Errorf("indices rank %d != data rank %d", len(idx.Shape), len(x.Shape))
+	}
+	for d := range x.Shape {
+		if d != axis && idx.Shape[d] > x.Shape[d] {
+			return fmt.Errorf("indices shape %v exceeds data shape %v", idx.Shape, x.Shape)
+		}
 	}
 	out := newTensor(x.Kind, idx.Shape)
 	rank := len(x.Shape)
@@ -493,7 +560,10 @@ func gatherElementsNode(n *Node, env map[string]*Tensor) error {
 }
 
 func sliceNode(n *Node, env map[string]*Tensor) error {
-	x := env[n.In[0]]
+	x, err := requiredInput(n, env, 0)
+	if err != nil {
+		return err
+	}
 	getI := func(i int) *Tensor {
 		if i < len(n.In) && n.In[i] != "" {
 			return env[n.In[i]]
@@ -501,9 +571,19 @@ func sliceNode(n *Node, env map[string]*Tensor) error {
 		return nil
 	}
 	starts, ends := getI(1), getI(2)
+	if starts == nil || ends == nil {
+		return fmt.Errorf("Slice: starts and ends are required")
+	}
 	axesT, stepsT := getI(3), getI(4)
+	nAxes := starts.Numel()
+	if ends.Numel() != nAxes || (axesT != nil && axesT.Numel() != nAxes) || (stepsT != nil && stepsT.Numel() != nAxes) {
+		return fmt.Errorf("Slice: starts, ends, axes and steps must have the same length")
+	}
+	if starts.Kind != I64 || ends.Kind != I64 || (axesT != nil && axesT.Kind != I64) || (stepsT != nil && stepsT.Kind != I64) {
+		return fmt.Errorf("Slice: starts, ends, axes and steps must be int64")
+	}
 	rank := len(x.Shape)
-	axes := make([]int, starts.Numel())
+	axes := make([]int, nAxes)
 	for i := range axes {
 		axes[i] = i
 	}
@@ -662,13 +742,22 @@ func clamp(v, lo, hi int) int {
 }
 
 func expandNode(n *Node, env map[string]*Tensor) error {
-	x := env[n.In[0]]
-	st := env[n.In[1]]
+	x, err := requiredInput(n, env, 0)
+	if err != nil {
+		return err
+	}
+	st, err := requiredInput(n, env, 1)
+	if err != nil {
+		return err
+	}
 	if st.Kind != I64 {
 		return fmt.Errorf("expand shape must be int64")
 	}
 	target := make([]int, len(st.I))
 	for i, v := range st.I {
+		if v < 0 {
+			return fmt.Errorf("expand has negative dimension %d", v)
+		}
 		target[i] = int(v)
 	}
 	shape, err := broadcastShape(x.Shape, target)
@@ -738,13 +827,31 @@ func expandF32(dst, src []float32, from, shape []int) bool {
 }
 
 func rangeNode(n *Node, env map[string]*Tensor) error {
-	start := env[n.In[0]]
-	limit := env[n.In[1]]
-	delta := env[n.In[2]]
+	start, err := requiredInput(n, env, 0)
+	if err != nil {
+		return err
+	}
+	limit, err := requiredInput(n, env, 1)
+	if err != nil {
+		return err
+	}
+	delta, err := requiredInput(n, env, 2)
+	if err != nil {
+		return err
+	}
 	if start.Kind == I64 {
-		s, _ := scalarI64(start)
-		l, _ := scalarI64(limit)
-		d, _ := scalarI64(delta)
+		s, err := scalarI64(start)
+		if err != nil {
+			return err
+		}
+		l, err := scalarI64(limit)
+		if err != nil {
+			return err
+		}
+		d, err := scalarI64(delta)
+		if err != nil {
+			return err
+		}
 		if d == 0 {
 			return fmt.Errorf("range delta is zero")
 		}
@@ -759,9 +866,18 @@ func rangeNode(n *Node, env map[string]*Tensor) error {
 		env[n.Out[0]] = out
 		return nil
 	}
-	s, _ := scalarF32(start)
-	l, _ := scalarF32(limit)
-	d, _ := scalarF32(delta)
+	s, err := scalarF32(start)
+	if err != nil {
+		return err
+	}
+	l, err := scalarF32(limit)
+	if err != nil {
+		return err
+	}
+	d, err := scalarF32(delta)
+	if err != nil {
+		return err
+	}
 	if d == 0 {
 		return fmt.Errorf("range delta is zero")
 	}
@@ -788,12 +904,18 @@ func sign(v int64) int64 {
 }
 
 func constantOfShapeNode(n *Node, env map[string]*Tensor) error {
-	st := env[n.In[0]]
+	st, err := requiredInput(n, env, 0)
+	if err != nil {
+		return err
+	}
 	if st.Kind != I64 {
 		return fmt.Errorf("shape must be int64")
 	}
 	shape := make([]int, len(st.I))
 	for i, v := range st.I {
+		if v < 0 {
+			return fmt.Errorf("ConstantOfShape: negative dimension %d", v)
+		}
 		shape[i] = int(v)
 	}
 	vt, err := n.tensorAttr("value")
@@ -820,29 +942,29 @@ const (
 )
 
 func reduceNode(n *Node, env map[string]*Tensor, op reduceOp) error {
-	x := env[n.In[0]]
+	x, err := requiredInput(n, env, 0)
+	if err != nil {
+		return err
+	}
 	rank := len(x.Shape)
 	var axes []int
 	if len(n.In) > 1 && n.In[1] != "" {
-		at := env[n.In[1]]
+		at, err := requiredInput(n, env, 1)
+		if err != nil {
+			return err
+		}
+		if at.Kind != I64 {
+			return fmt.Errorf("reduce axes must be int64")
+		}
 		for _, v := range at.I {
-			a := int(v)
-			if a < 0 {
-				a += rank
-			}
-			axes = append(axes, a)
+			axes = append(axes, int(v))
 		}
 	} else if a := n.intsAttr("axes"); a != nil {
-		for _, v := range a {
-			if v < 0 {
-				v += rank
-			}
-			axes = append(axes, v)
-		}
+		axes = append(axes, a...)
 	}
-	if axes == nil {
+	if len(axes) == 0 {
 		if n.intAttr("noop_with_empty_axes", 0) != 0 {
-			x.shared = true
+			x.shared.Store(true)
 			env[n.Out[0]] = x
 			return nil
 		}
@@ -853,6 +975,12 @@ func reduceNode(n *Node, env map[string]*Tensor, op reduceOp) error {
 	keep := n.intAttr("keepdims", 1) != 0
 	red := make(map[int]bool)
 	for _, a := range axes {
+		if a < 0 {
+			a += rank
+		}
+		if a < 0 || a >= rank {
+			return fmt.Errorf("reduce axis %d out of range for rank %d", a, rank)
+		}
 		red[a] = true
 	}
 	outShape := make([]int, 0, rank)
@@ -908,7 +1036,7 @@ func reduceNode(n *Node, env map[string]*Tensor, op reduceOp) error {
 			pos[d] = 0
 		}
 	}
-	if op == reduceMean {
+	if op == reduceMean && out.Numel() > 0 {
 		cnt := x.Numel() / out.Numel()
 		for i := 0; i < out.Numel(); i++ {
 			out.set(i, out.at(i)/float64(cnt))
@@ -963,8 +1091,17 @@ func reduceTrailingF32(dst, src []float32, shape []int, red map[int]bool, op red
 }
 
 func cumsumNode(n *Node, env map[string]*Tensor) error {
-	x := env[n.In[0]]
-	axisT := env[n.In[1]]
+	x, err := requiredInput(n, env, 0)
+	if err != nil {
+		return err
+	}
+	axisT, err := requiredInput(n, env, 1)
+	if err != nil {
+		return err
+	}
+	if axisT.Kind != I64 {
+		return fmt.Errorf("CumSum axis must be int64")
+	}
 	ax64, err := scalarI64(axisT)
 	if err != nil {
 		return err

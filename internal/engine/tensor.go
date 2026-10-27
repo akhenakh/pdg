@@ -2,9 +2,9 @@ package engine
 
 import (
 	"fmt"
-	"math"
 	"os"
 	"sync"
+	"sync/atomic"
 )
 
 // Kind is the storage type of a tensor. The model uses float32, int64
@@ -39,8 +39,19 @@ type Tensor struct {
 	// shared marks a tensor whose storage the engine does not own: it is
 	// aliased by another tensor (Reshape/Squeeze reuse the input buffer) or it
 	// is a graph input supplied by the caller. Such buffers are never
-	// recycled.
-	shared bool
+	// recycled. It is atomic because concurrent Runs may mark the same graph
+	// input.
+	shared atomic.Bool
+}
+
+// aliasOf returns a tensor with the given shape that shares x's storage. Both
+// sides are marked shared so neither buffer can be recycled while the other is
+// live.
+func aliasOf(x *Tensor, shape []int) *Tensor {
+	x.shared.Store(true)
+	t := &Tensor{Kind: x.Kind, Shape: shape, F: x.F, F64: x.F64, I: x.I}
+	t.shared.Store(true)
+	return t
 }
 
 func numel(shape []int) int {
@@ -123,7 +134,7 @@ func putF32Buf(b []float32) {
 
 // release recycles a dead tensor's storage.
 func release(t *Tensor) {
-	if t == nil || t.shared || t.Kind != F32 {
+	if t == nil || t.shared.Load() || t.Kind != F32 {
 		return
 	}
 	putF32Buf(t.F)
@@ -362,5 +373,3 @@ func scalarI64(t *Tensor) (int64, error) {
 	}
 	return int64(t.at(0)), nil
 }
-
-var _ = math.Abs
